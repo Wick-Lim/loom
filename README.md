@@ -152,7 +152,8 @@ cargo install loom-vcs-server
 | `e2e-suite/` | 독립 Opaque-Box E2E 테스트 스위트 (Tier 0~4, 283개 테스트) |
 | `benches/` | 독립 멀티 에이전트 성능 SLA 벤치마크 하네스 (`loom-bench`) |
 | [`BENCHMARK_REPORT.md`](./BENCHMARK_REPORT.md) | Windows 11 호스트 10-뷰포트 성능 SLA 실측 리포트 |
-| [`RELEASING.md`](./RELEASING.md) | 멀티 채널 배포 준비(토큰/Tap 설정) 및 릴리즈 절차 가이드 |
+| [`docs/REMOTE_PROTOCOL.md`](./docs/REMOTE_PROTOCOL.md) | 네이티브 원격 `/v1` HTTP · Presigned CAS · SSE · 서버리스 연동 프로토콜 명세 |
+| [`RELEASING.md`](./RELEASING.md) | 멀티 채널 배포 준비(토큰/Tap · 공식 homebrew-core) 및 릴리즈 절차 가이드 |
 
 ### `.loom/` 디렉터리 레이아웃
 
@@ -304,16 +305,19 @@ loom --repo /path/to/repo mcp serve --viewport auth-refactor --http 127.0.0.1:87
 
 - **클라이언트 Bearer 토큰 해석 우선순위:** `--token` 플래그 → `LOOM_TOKEN` → `LOOM_REMOTE_TOKEN` → `.loom/config.toml`의 `remotes.<name>.token_env` → `remotes.<name>.token` (`loom remote list` 및 `op_log` 요약에는 원문 토큰이 노출되지 않습니다.)
 
-### HTTP 엔드포인트 (`/v1`)
+### HTTP 엔드포인트 및 서버리스/SSE 확장 (`/v1`)
 
 | 엔드포인트 | 역할 |
 | :--- | :--- |
-| `GET /healthz` | 서버 헬스 체크 |
-| `GET /v1/repos/<slug>/info` | 원격 저장소 정보 및 브랜치 레퍼런스 조회 |
-| `POST /v1/repos/<slug>/cas/has` | 누락된 BLAKE3 CAS 해시 프리플라이트 질의 |
+| `GET /healthz` | 서버 헬스 체크, 프로토콜 버전 및 `capabilities` 조회 |
+| `GET /v1/repos/<slug>/info` | 원격 저장소 정보, `capabilities`, 브랜치 레퍼런스 조회 |
+| `POST /v1/repos/<slug>/cas/has` | 누락된 BLAKE3 CAS 해시 프리플라이트 질의 (서버리스용 선택적 `upload_urls` 반환 가능) |
 | `PUT` / `GET /v1/repos/<slug>/cas/<hex>` | `application/zstd` CAS 블롭 해시 검증 업로드·다운로드 |
 | `POST /v1/repos/<slug>/push` | Fast-forward 검증(`409`) 및 CAS 완결성 확인(`422`) 후 원자적 원격 반영 (`--force` 지원) |
-| `POST /v1/repos/<slug>/pull` | 증분 캡슐 · 패치 · CAS · `NegativeEdge` 수신 (분기 시 3-way 병합 및 활성 뷰포트 리베이스) |
+| `POST /v1/repos/<slug>/pull` | 증분 캡슐 · 패치 · CAS · `NegativeEdge` 수신 (선택적 `download_urls` 및 3-way 병합 / 활성 뷰포트 리베이스) |
+| `GET /v1/repos/<slug>/events` | 저장소 변경 사항 실시간 SSE(`text/event-stream`) 스트림 및 `Last-Event-ID` 재연결 재생 |
+
+- **서버리스 + Object Storage + SSE 연동 여지:** `https://<host>/<prefix>/repos/<slug>` 서브패스 마운트 URL과 Presigned CAS 전송 URL(`upload_urls` / `download_urls`, 외부 URL로는 Bearer 토큰 비전송)을 지원합니다. 전체 프로토콜 명세와 서버리스 매핑 예시는 [`docs/REMOTE_PROTOCOL.md`](./docs/REMOTE_PROTOCOL.md)를 참고하세요.
 
 ---
 
@@ -356,7 +360,7 @@ token_env = "LOOM_TOKEN"
 # 정적 분석 (경고 0건 기준)
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 워크스페이스 단위·통합 테스트 (294 tests, loom-server HTTP · cli_remote · agy CLI 연동 포함)
+# 워크스페이스 단위·통합 테스트 (299 tests, loom-server HTTP/SSE · cli_remote · agy CLI 연동 포함)
 cargo test --workspace
 
 # Opaque-Box E2E 테스트 스위트 (Tier 0~4, 283 tests)

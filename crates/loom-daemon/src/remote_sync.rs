@@ -118,7 +118,20 @@ fn resolve_branch(branch_arg: Option<&str>) -> Result<String, RpcError> {
 }
 
 fn remote_key(parsed: &ParsedRemoteUrl) -> String {
-    format!("{}/{}", parsed.base_url.trim_end_matches('/'), parsed.repo_slug)
+    parsed.canonical_url()
+}
+
+fn validate_transfer_url(raw: &str) -> Result<&str, RpcError> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(RpcError::new(
+            RpcErrorCode::InvalidState,
+            format!("invalid presigned CAS transfer URL `{raw}`"),
+        ));
+    }
+    Ok(trimmed)
 }
 
 fn remote_api_url(parsed: &ParsedRemoteUrl, suffix: &str) -> String {
@@ -313,23 +326,85 @@ pub async fn remote_push(
     if !has_resp.status().is_success() {
         return Err(map_http_error(has_resp, "CAS preflight failed").await);
     }
-    let CasHasResponse { missing } = has_resp
+    let CasHasResponse {
+        missing,
+        upload_urls,
+    } = has_resp
         .json()
         .await
         .map_err(|e| RpcError::new(RpcErrorCode::IoError, e.to_string()))?;
 
     let mut uploaded_cas_blobs = 0usize;
     for hash in missing {
-        let raw_zst = cas
-            .get_raw_compressed(&hash)
+        let hex = hash.to_hex();
+        let put_resp = if let Some(target) = upload_urls.get(&hex) {
+            let target_url = validate_transfer_url(&target.url)?;
+            let method = match target
+                .method
+                .as_deref()
+                .map(|m| m.trim().to_ascii_uppercase())
+                .as_deref()
+            {
+                None | Some("") | Some("PUT") => reqwest::Method::PUT,
+                Some("POST") => reqwest::Method::POST,
+                Some(other) => {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InvalidState,
+                        format!("unsupported presigned CAS upload method `{other}`"),
+                    ));
+                }
+            };
+            let is_identity = target
+                .encoding
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case("identity"));
+            let body_bytes = if is_identity {
+                cas.get_bytes(&hash)
+            } else {
+                cas.get_raw_compressed(&hash)
+            }
             .map_err(|e| RpcError::new(RpcErrorCode::StorageError, e.to_string()))?;
-        let put_url = remote_api_url(&parsed, &format!("cas/{}", hash.to_hex()));
-        let put_resp = apply_auth(client.put(&put_url), resolved_token.as_deref())
-            .header("content-type", "application/zstd")
-            .body(raw_zst)
-            .send()
-            .await
-            .map_err(|e| RpcError::new(RpcErrorCode::IoError, format!("CAS upload error: {e}")))?;
+
+            // Never forward the Loom Bearer token to external/presigned object storage URLs.
+            let mut req = client.request(method, target_url);
+            let mut has_content_type = false;
+            for (k, v) in &target.headers {
+                if k.eq_ignore_ascii_case("content-type") {
+                    has_content_type = true;
+                }
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if !has_content_type {
+                req = req.header(
+                    "content-type",
+                    if is_identity {
+                        "application/octet-stream"
+                    } else {
+                        "application/zstd"
+                    },
+                );
+            }
+            req.body(body_bytes)
+                .send()
+                .await
+                .map_err(|e| {
+                    RpcError::new(
+                        RpcErrorCode::IoError,
+                        format!("presigned CAS upload error: {e}"),
+                    )
+                })?
+        } else {
+            let raw_zst = cas
+                .get_raw_compressed(&hash)
+                .map_err(|e| RpcError::new(RpcErrorCode::StorageError, e.to_string()))?;
+            let put_url = remote_api_url(&parsed, &format!("cas/{hex}"));
+            apply_auth(client.put(&put_url), resolved_token.as_deref())
+                .header("content-type", "application/zstd")
+                .body(raw_zst)
+                .send()
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::IoError, format!("CAS upload error: {e}")))?
+        };
         if !put_resp.status().is_success() {
             return Err(map_http_error(put_resp, "CAS upload failed").await);
         }
@@ -532,24 +607,75 @@ pub async fn remote_pull(
         if cas.contains(hash) {
             continue;
         }
-        let get_url = remote_api_url(&parsed, &format!("cas/{}", hash.to_hex()));
-        let blob_resp = apply_auth(client.get(&get_url), resolved_token.as_deref())
-            .header("accept", "application/zstd")
-            .send()
-            .await
-            .map_err(|e| RpcError::new(RpcErrorCode::IoError, format!("CAS download error: {e}")))?;
-        if !blob_resp.status().is_success() {
-            return Err(map_http_error(blob_resp, "CAS download failed").await);
-        }
-        let zst_bytes = blob_resp
-            .bytes()
-            .await
-            .map_err(|e| RpcError::new(RpcErrorCode::IoError, e.to_string()))?;
-        if cas
-            .put_verified_compressed(hash, &zst_bytes)
-            .map_err(|e| RpcError::new(RpcErrorCode::StorageError, e.to_string()))?
-        {
-            downloaded_cas_blobs += 1;
+        let hex = hash.to_hex();
+        if let Some(target) = resp.download_urls.get(&hex) {
+            let target_url = validate_transfer_url(&target.url)?;
+            let is_identity = target
+                .encoding
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case("identity"));
+            // Never forward the Loom Bearer token to external/presigned object storage URLs.
+            let mut req = client.get(target_url);
+            for (k, v) in &target.headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let blob_resp = req.send().await.map_err(|e| {
+                RpcError::new(
+                    RpcErrorCode::IoError,
+                    format!("presigned CAS download error: {e}"),
+                )
+            })?;
+            if !blob_resp.status().is_success() {
+                return Err(map_http_error(blob_resp, "presigned CAS download failed").await);
+            }
+            let raw_bytes = blob_resp
+                .bytes()
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::IoError, e.to_string()))?;
+            if is_identity {
+                let actual = Blake3Hash::from_bytes(&raw_bytes);
+                if actual != *hash {
+                    return Err(RpcError::new(
+                        RpcErrorCode::IoError,
+                        format!(
+                            "presigned CAS download hash mismatch: expected {}, actual {}",
+                            hex,
+                            actual.to_hex()
+                        ),
+                    ));
+                }
+                let _ = cas
+                    .put_bytes(&raw_bytes)
+                    .map_err(|e| RpcError::new(RpcErrorCode::StorageError, e.to_string()))?;
+                downloaded_cas_blobs += 1;
+            } else if cas
+                .put_verified_compressed(hash, &raw_bytes)
+                .map_err(|e| RpcError::new(RpcErrorCode::StorageError, e.to_string()))?
+            {
+                downloaded_cas_blobs += 1;
+            }
+        } else {
+            let get_url = remote_api_url(&parsed, &format!("cas/{hex}"));
+            let blob_resp = apply_auth(client.get(&get_url), resolved_token.as_deref())
+                .header("accept", "application/zstd")
+                .send()
+                .await
+                .map_err(|e| {
+                    RpcError::new(RpcErrorCode::IoError, format!("CAS download error: {e}"))
+                })?;
+            if !blob_resp.status().is_success() {
+                return Err(map_http_error(blob_resp, "CAS download failed").await);
+            }
+            let zst_bytes = blob_resp
+                .bytes()
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::IoError, e.to_string()))?;
+            if cas
+                .put_verified_compressed(hash, &zst_bytes)
+                .map_err(|e| RpcError::new(RpcErrorCode::StorageError, e.to_string()))?
+            {
+                downloaded_cas_blobs += 1;
+            }
         }
     }
 

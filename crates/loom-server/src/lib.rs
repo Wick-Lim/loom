@@ -1,8 +1,9 @@
 use bytes::Bytes;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use http::HeaderName;
+use http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Either, Full};
+use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -12,21 +13,24 @@ use loom_core::model::{
     AstPatchRecord, Blake3Hash, CausalCapsule, NegativeEdge, RepoMeta, WorkspaceSnapshot, now_ns,
 };
 use loom_core::remote::{
-    CasHasRequest, CasHasResponse, REMOTE_PROTOCOL_VERSION, RemoteErrorBody, RemotePullRequest,
-    RemotePullResponse, RemotePushRequest, RemotePushResponse, RemoteRefState, RemoteRepoInfo,
-    collect_required_cas_hashes, constant_time_eq, validate_repo_slug,
+    CasHasRequest, CasHasResponse, REMOTE_PROTOCOL_VERSION, RemoteCapabilities, RemoteErrorBody,
+    RemoteEvent, RemoteEventPayload, RemotePullRequest, RemotePullResponse, RemotePushRequest,
+    RemotePushResponse, RemoteRefState, RemoteRepoInfo, collect_required_cas_hashes,
+    constant_time_eq, validate_repo_slug,
 };
 use redb::ReadableTable;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context, Poll};
 use tempfile::NamedTempFile;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone)]
@@ -38,6 +42,8 @@ pub struct ServerConfig {
     pub allow_auto_create: bool,
     pub zstd_level: i32,
     pub max_body_bytes: usize,
+    pub sse_heartbeat_secs: u64,
+    pub sse_history_limit: usize,
 }
 
 impl Default for ServerConfig {
@@ -50,18 +56,42 @@ impl Default for ServerConfig {
             allow_auto_create: true,
             zstd_level: 3,
             max_body_bytes: 64 * 1024 * 1024,
+            sse_heartbeat_secs: 15,
+            sse_history_limit: 256,
         }
     }
 }
 
+pub struct SseBody {
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl Body for SseBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.rx
+            .poll_recv(cx)
+            .map(|opt| opt.map(|bytes| Ok(Frame::data(bytes))))
+    }
+}
+
+pub type ServerBody = Either<Full<Bytes>, SseBody>;
+
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    sse_shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<anyhow::Result<()>>,
 }
 
 impl ServerHandle {
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        let _ = self.sse_shutdown_tx.send(true);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -75,9 +105,28 @@ struct ServerRefsFile {
     refs: BTreeMap<String, RemoteRefState>,
 }
 
+struct RepoEventChannel {
+    next_seq: u64,
+    history: VecDeque<RemoteEvent>,
+    tx: broadcast::Sender<RemoteEvent>,
+}
+
+impl RepoEventChannel {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            next_seq: 0,
+            history: VecDeque::new(),
+            tx,
+        }
+    }
+}
+
 struct ServerState {
     config: ServerConfig,
     repo_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    event_channels: StdMutex<HashMap<String, RepoEventChannel>>,
+    sse_shutdown_tx: watch::Sender<bool>,
 }
 
 impl ServerState {
@@ -88,6 +137,56 @@ impl ServerState {
                 .entry(slug.to_string())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
+    }
+
+    fn publish_event(&self, slug: &str, payload: RemoteEventPayload) {
+        let history_limit = self.config.sse_history_limit.max(1);
+        let mut guard = self
+            .event_channels
+            .lock()
+            .expect("event channels mutex poisoned");
+        let ch = guard
+            .entry(slug.to_string())
+            .or_insert_with(RepoEventChannel::new);
+        ch.next_seq += 1;
+        let seq = ch.next_seq;
+        let ev = RemoteEvent {
+            id: seq.to_string(),
+            seq,
+            repo: slug.to_string(),
+            timestamp_ns: now_ns(),
+            payload,
+        };
+        ch.history.push_back(ev.clone());
+        while ch.history.len() > history_limit {
+            ch.history.pop_front();
+        }
+        let _ = ch.tx.send(ev);
+    }
+
+    fn subscribe_events(
+        &self,
+        slug: &str,
+        last_event_id: Option<&str>,
+    ) -> (Vec<RemoteEvent>, broadcast::Receiver<RemoteEvent>) {
+        let since_seq = last_event_id
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        let mut guard = self
+            .event_channels
+            .lock()
+            .expect("event channels mutex poisoned");
+        let ch = guard
+            .entry(slug.to_string())
+            .or_insert_with(RepoEventChannel::new);
+        let replay: Vec<RemoteEvent> = ch
+            .history
+            .iter()
+            .filter(|ev| ev.seq > since_seq)
+            .cloned()
+            .collect();
+        let rx = ch.tx.subscribe();
+        (replay, rx)
     }
 
     fn is_authorized(&self, req: &Request<Incoming>) -> bool {
@@ -139,9 +238,12 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<ServerHand
     let listener = TcpListener::bind(config.bind).await?;
     let local_addr = listener.local_addr()?;
 
+    let (sse_shutdown_tx, _) = watch::channel(false);
     let state = Arc::new(ServerState {
         config,
         repo_locks: StdMutex::new(HashMap::new()),
+        event_channels: StdMutex::new(HashMap::new()),
+        sse_shutdown_tx: sse_shutdown_tx.clone(),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -179,6 +281,7 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<ServerHand
     Ok(ServerHandle {
         local_addr,
         shutdown_tx: Some(shutdown_tx),
+        sse_shutdown_tx,
         task,
     })
 }
@@ -191,6 +294,7 @@ enum Route {
     CasBlob { slug: String, hash_hex: String },
     Push { slug: String },
     Pull { slug: String },
+    Events { slug: String },
 }
 
 fn parse_route(path: &str) -> Result<Option<Route>, String> {
@@ -216,6 +320,10 @@ fn parse_route(path: &str) -> Result<Option<Route>, String> {
         let slug = validate_repo_slug(raw_slug)?;
         return Ok(Some(Route::Pull { slug }));
     }
+    if let Some(raw_slug) = rest.strip_suffix("/events") {
+        let slug = validate_repo_slug(raw_slug)?;
+        return Ok(Some(Route::Events { slug }));
+    }
     if let Some((raw_slug, hash_hex)) = rest.rsplit_once("/cas/") {
         let slug = validate_repo_slug(raw_slug)?;
         if hash_hex.is_empty() || hash_hex.contains('/') {
@@ -229,16 +337,16 @@ fn parse_route(path: &str) -> Result<Option<Route>, String> {
     Ok(None)
 }
 
-fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
+fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<ServerBody> {
     let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(bytes)))
+        .body(Either::Left(Full::new(Bytes::from(bytes))))
         .expect("valid JSON response")
 }
 
-fn error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response<Full<Bytes>> {
+fn error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response<ServerBody> {
     json_response(
         status,
         &RemoteErrorBody {
@@ -253,7 +361,7 @@ fn error_response(status: StatusCode, code: &str, message: impl Into<String>) ->
 async fn read_body_limited(
     mut body: Incoming,
     limit: usize,
-) -> Result<Vec<u8>, Response<Full<Bytes>>> {
+) -> Result<Vec<u8>, Response<ServerBody>> {
     let mut out = Vec::new();
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(|e| {
@@ -273,7 +381,7 @@ async fn read_body_limited(
     Ok(out)
 }
 
-async fn handle_request(req: Request<Incoming>, state: &Arc<ServerState>) -> Response<Full<Bytes>> {
+async fn handle_request(req: Request<Incoming>, state: &Arc<ServerState>) -> Response<ServerBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
@@ -294,6 +402,10 @@ async fn handle_request(req: Request<Incoming>, state: &Arc<ServerState>) -> Res
                 "server": "loom-server",
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol_version": REMOTE_PROTOCOL_VERSION,
+                "capabilities": {
+                    "presigned_cas": false,
+                    "sse_events": true,
+                },
             }),
         );
     }
@@ -376,7 +488,88 @@ async fn handle_request(req: Request<Incoming>, state: &Arc<ServerState>) -> Res
             };
             handle_pull(state, &slug, body).await
         }
+        Route::Events { slug } => {
+            if method != Method::GET {
+                return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "expected GET");
+            }
+            let last_event_id = req
+                .headers()
+                .get("last-event-id")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            handle_events(state, &slug, last_event_id).await
+        }
     }
+}
+
+async fn handle_events(
+    state: &Arc<ServerState>,
+    slug: &str,
+    last_event_id: Option<String>,
+) -> Response<ServerBody> {
+    let (replay, mut bcast_rx) = state.subscribe_events(slug, last_event_id.as_deref());
+    let (tx, rx) = mpsc::channel::<Bytes>(64);
+    let mut shutdown_rx = state.sse_shutdown_tx.subscribe();
+    let heartbeat_secs = state.config.sse_heartbeat_secs.max(1);
+
+    tokio::spawn(async move {
+        if tx
+            .send(Bytes::from_static(b": loom-events-ready\n\n"))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut last_sent_seq = 0u64;
+        for ev in replay {
+            if let Ok(frame) = ev.to_sse_frame() {
+                if tx.send(Bytes::from(frame)).await.is_err() {
+                    return;
+                }
+                last_sent_seq = last_sent_seq.max(ev.seq);
+            }
+        }
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(heartbeat_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    break;
+                }
+                recv_res = bcast_rx.recv() => {
+                    match recv_res {
+                        Ok(ev) => {
+                            if ev.seq <= last_sent_seq {
+                                continue;
+                            }
+                            if let Ok(frame) = ev.to_sse_frame() {
+                                if tx.send(Bytes::from(frame)).await.is_err() {
+                                    break;
+                                }
+                                last_sent_seq = ev.seq;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = interval.tick() => {
+                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(CACHE_CONTROL, "no-cache")
+        .header(HeaderName::from_static("x-accel-buffering"), "no")
+        .body(Either::Right(SseBody { rx }))
+        .expect("valid SSE response")
 }
 
 fn repo_storage_dir(data_dir: &Path, slug: &str) -> PathBuf {
@@ -495,18 +688,25 @@ fn validate_branch_name(branch: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-async fn handle_repo_info(state: &Arc<ServerState>, slug: &str) -> Response<Full<Bytes>> {
+async fn handle_repo_info(state: &Arc<ServerState>, slug: &str) -> Response<ServerBody> {
     let lock = state.repo_lock(slug);
     let _guard = lock.lock().await;
     let repo_dir = repo_storage_dir(&state.config.data_dir, slug);
     let slug_owned = slug.to_string();
     let zstd_level = state.config.zstd_level;
+    let caps = RemoteCapabilities {
+        presigned_cas: false,
+        sse_events: true,
+        max_body_bytes: Some(state.config.max_body_bytes as u64),
+    };
 
     let res = tokio::task::spawn_blocking(move || -> Result<RemoteRepoInfo, (StatusCode, String, String)> {
         if !repo_exists(&repo_dir) {
             return Ok(RemoteRepoInfo {
                 repo: slug_owned,
                 exists: false,
+                protocol_version: REMOTE_PROTOCOL_VERSION,
+                capabilities: caps,
                 ..Default::default()
             });
         }
@@ -526,6 +726,8 @@ async fn handle_repo_info(state: &Arc<ServerState>, slug: &str) -> Response<Full
         Ok(RemoteRepoInfo {
             repo: slug_owned,
             exists: true,
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            capabilities: caps,
             refs: refs.refs,
             capsule_count: capsules.len() as u64,
             patch_count: patches.len() as u64,
@@ -546,7 +748,7 @@ async fn handle_cas_has(
     state: &Arc<ServerState>,
     slug: &str,
     body: Vec<u8>,
-) -> Response<Full<Bytes>> {
+) -> Response<ServerBody> {
     let req: CasHasRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid_json", e.to_string()),
@@ -568,7 +770,10 @@ async fn handle_cas_has(
                 missing.push(h);
             }
         }
-        Ok(CasHasResponse { missing })
+        Ok(CasHasResponse {
+            missing,
+            upload_urls: BTreeMap::new(),
+        })
     })
     .await;
 
@@ -585,7 +790,7 @@ async fn handle_cas_put(
     hash_hex: &str,
     is_zstd: bool,
     body: Vec<u8>,
-) -> Response<Full<Bytes>> {
+) -> Response<ServerBody> {
     let expected = match Blake3Hash::from_hex(hash_hex) {
         Ok(h) => h,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid_hash", e.to_string()),
@@ -661,7 +866,7 @@ async fn handle_cas_get(
     slug: &str,
     hash_hex: &str,
     wants_zstd: bool,
-) -> Response<Full<Bytes>> {
+) -> Response<ServerBody> {
     let expected = match Blake3Hash::from_hex(hash_hex) {
         Ok(h) => h,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid_hash", e.to_string()),
@@ -718,7 +923,7 @@ async fn handle_cas_get(
                     "application/octet-stream"
                 },
             )
-            .body(Full::new(Bytes::from(bytes)))
+            .body(Either::Left(Full::new(Bytes::from(bytes))))
             .expect("valid binary response"),
         Ok(Err((st, code, msg))) => error_response(st, &code, msg),
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()),
@@ -773,7 +978,7 @@ async fn handle_push(
     state: &Arc<ServerState>,
     slug: &str,
     body: Vec<u8>,
-) -> Response<Full<Bytes>> {
+) -> Response<ServerBody> {
     let req: RemotePushRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid_json", e.to_string()),
@@ -795,7 +1000,8 @@ async fn handle_push(
     let zstd_level = state.config.zstd_level;
     let allow_create = state.config.allow_auto_create;
 
-    let res = tokio::task::spawn_blocking(move || -> Result<RemotePushResponse, (StatusCode, RemoteErrorBody)> {
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<(RemotePushResponse, Vec<NegativeEdge>), (StatusCode, RemoteErrorBody)> {
         let (db, cas, mut refs) =
             open_repo_db_and_cas(&repo_dir, &slug_owned, zstd_level, allow_create).map_err(
                 |(st, code, msg)| {
@@ -868,6 +1074,7 @@ async fn handle_push(
         let mut accepted_capsules = 0usize;
         let mut accepted_patches = 0usize;
         let mut accepted_negative_edges = 0usize;
+        let mut inserted_edges: Vec<NegativeEdge> = Vec::new();
 
         let wtx = db.begin_write().map_err(|e| {
             (
@@ -920,6 +1127,7 @@ async fn handle_push(
                 for sym in dedup_syms {
                     StateDb::insert_negative_edge_in_tx(&mut neg_table, &sym, &edge).map_err(db_err)?;
                 }
+                inserted_edges.push(edge);
                 accepted_negative_edges += 1;
             }
 
@@ -958,20 +1166,46 @@ async fn handle_push(
             )
         })?;
 
-        Ok(RemotePushResponse {
-            repo: slug_owned,
-            branch,
-            head_capsule_id: final_head_capsule,
-            head_snapshot_cas: final_head_snap,
-            accepted_capsules,
-            accepted_patches,
-            accepted_negative_edges,
-        })
+        Ok((
+            RemotePushResponse {
+                repo: slug_owned,
+                branch,
+                head_capsule_id: final_head_capsule,
+                head_snapshot_cas: final_head_snap,
+                accepted_capsules,
+                accepted_patches,
+                accepted_negative_edges,
+            },
+            inserted_edges,
+        ))
     })
     .await;
 
     match res {
-        Ok(Ok(resp)) => json_response(StatusCode::OK, &resp),
+        Ok(Ok((resp, inserted_edges))) => {
+            state.publish_event(
+                slug,
+                RemoteEventPayload::RefUpdated {
+                    branch: resp.branch.clone(),
+                    head_capsule_id: resp.head_capsule_id.clone(),
+                    head_snapshot_cas: resp.head_snapshot_cas,
+                    accepted_capsules: resp.accepted_capsules,
+                    accepted_patches: resp.accepted_patches,
+                },
+            );
+            for edge in inserted_edges {
+                state.publish_event(
+                    slug,
+                    RemoteEventPayload::NegativeEdgeAdded {
+                        edge_id: edge.edge_id,
+                        failure_kind: edge.failure_kind,
+                        touched_symbols: edge.touched_symbols,
+                        lesson_summary: edge.lesson_summary,
+                    },
+                );
+            }
+            json_response(StatusCode::OK, &resp)
+        }
         Ok(Err((st, body))) => json_response(st, &body),
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()),
     }
@@ -1067,7 +1301,7 @@ async fn handle_pull(
     state: &Arc<ServerState>,
     slug: &str,
     body: Vec<u8>,
-) -> Response<Full<Bytes>> {
+) -> Response<ServerBody> {
     let req: RemotePullRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid_json", e.to_string()),
@@ -1136,6 +1370,7 @@ async fn handle_pull(
             patches,
             negative_edges,
             required_cas_hashes,
+            download_urls: BTreeMap::new(),
         })
     })
     .await;

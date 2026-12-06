@@ -2677,9 +2677,14 @@ name = "loom-vcs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "crossterm",
  "gix",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "interprocess",
  "loom-vcs-core",
  "loom-vcs-daemon",

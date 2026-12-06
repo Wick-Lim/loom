@@ -54,6 +54,7 @@ function parseArgs(argv) {
     version: null,
     repo: "Wick-Lim/loom",
     checksums: null,
+    sourceSha256: null,
     outRoot: DEFAULT_OUT_ROOT,
     placeholder: false,
     syncNpm: false,
@@ -71,6 +72,9 @@ function parseArgs(argv) {
         break;
       case "--checksums":
         opts.checksums = argv[++i];
+        break;
+      case "--source-sha256":
+        opts.sourceSha256 = argv[++i];
         break;
       case "--out-root":
         opts.outRoot = path.resolve(argv[++i]);
@@ -98,6 +102,14 @@ function parseArgs(argv) {
     throw new Error(`Invalid semver version "${opts.version}"`);
   }
   opts.version = cleanVer;
+
+  if (opts.sourceSha256 !== null) {
+    const cleanSha = String(opts.sourceSha256).trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(cleanSha)) {
+      throw new Error(`Invalid --source-sha256 "${opts.sourceSha256}" (expected 64 hex chars)`);
+    }
+    opts.sourceSha256 = cleanSha;
+  }
 
   if (!opts.syncNpmOnly && !opts.checksums && !opts.placeholder) {
     throw new Error("Either --checksums <PATH> or --placeholder must be provided");
@@ -195,6 +207,50 @@ function renderHomebrewFormula(version, repo, sums) {
 
   test do
     assert_match version.to_s, shell_output("#{bin}/loom --version")
+  end
+end
+`;
+}
+
+function renderHomebrewCoreFormula(version, repo, sourceSha256) {
+  return `class LoomVcs < Formula
+  desc "Multi-agent native, local-first version control system"
+  homepage "https://github.com/${repo}"
+  url "https://github.com/${repo}/archive/refs/tags/v${version}.tar.gz"
+  sha256 "${sourceSha256}"
+  license any_of: ["MIT", "Apache-2.0"]
+  head "https://github.com/${repo}.git", branch: "main"
+
+  depends_on "rust" => :build
+
+  deny_network_access!
+
+  def fetch
+    system "cargo", "fetch", *std_cargo_fetch_args
+  end
+
+  def install
+    system "cargo", "install", *std_cargo_args(path: "crates/loom-cli")
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/loom --version")
+
+    ENV["LOOM_IDLE_TIMEOUT_MS"] = "500"
+    (testpath/"src").mkpath
+    (testpath/"src/lib.rs").write <<~RUST
+      pub fn greet() -> i32 {
+          1
+      }
+    RUST
+
+    init_json = JSON.parse(shell_output("#{bin}/loom --repo #{testpath} init --json"))
+    refute_empty init_json["repo_id"]
+    assert_path_exists testpath/".loom/config.toml"
+
+    status_json = JSON.parse(shell_output("#{bin}/loom --repo #{testpath} status --json"))
+    assert_equal 0, status_json["active_viewports"]
+    assert_operator status_json["protocol_version"], :>=, 1
   end
 end
 `;
@@ -337,6 +393,11 @@ function main() {
     const formulaPath = path.join(opts.outRoot, "Formula", "loom-vcs.rb");
     writeUtf8Lf(formulaPath, renderHomebrewFormula(opts.version, opts.repo, sums));
     written.push(formulaPath);
+
+    const sourceSha = opts.sourceSha256 ?? "0".repeat(64);
+    const coreFormulaPath = path.join(opts.outRoot, "packaging", "homebrew-core", "loom-vcs.rb");
+    writeUtf8Lf(coreFormulaPath, renderHomebrewCoreFormula(opts.version, opts.repo, sourceSha));
+    written.push(coreFormulaPath);
 
     const scoopPath = path.join(opts.outRoot, "packaging", "scoop", "loom-vcs.json");
     writeUtf8Lf(scoopPath, renderScoopManifest(opts.version, opts.repo, sums));

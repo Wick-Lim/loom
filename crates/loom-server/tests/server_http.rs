@@ -3,12 +3,13 @@ use loom_core::model::{
     Blake3Hash, CausalCapsule, FailureKind, NegativeEdge, WorkspaceSnapshot,
 };
 use loom_core::remote::{
-    CasHasRequest, CasHasResponse, RemotePullRequest, RemotePullResponse, RemotePushRequest,
-    RemotePushResponse, RemoteRepoInfo,
+    CasHasRequest, CasHasResponse, REMOTE_PROTOCOL_VERSION, RemoteEvent, RemoteEventPayload,
+    RemotePullRequest, RemotePullResponse, RemotePushRequest, RemotePushResponse, RemoteRepoInfo,
 };
 use loom_server::{ServerConfig, start_server};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::time::Duration;
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -73,6 +74,9 @@ async fn server_auth_cas_dedup_push_conflict_and_pull_roundtrip() {
         .await
         .unwrap();
     assert!(!info0.exists);
+    assert_eq!(info0.protocol_version, REMOTE_PROTOCOL_VERSION);
+    assert!(info0.capabilities.sse_events);
+    assert!(!info0.capabilities.presigned_cas);
 
     // Prepare local CAS blobs (file + snapshot manifest)
     let local_dir = TempDir::new().unwrap();
@@ -294,4 +298,227 @@ async fn server_auth_cas_dedup_push_conflict_and_pull_roundtrip() {
 
     let _ = Blake3Hash::ZERO;
     handle.shutdown().await.unwrap();
+}
+
+fn parse_complete_sse_events(raw: &str) -> Vec<(String, String, RemoteEvent)> {
+    let Some((complete, _)) = raw.rsplit_once("\n\n") else {
+        return Vec::new();
+    };
+    complete
+        .split("\n\n")
+        .filter_map(|block| {
+            let mut id = None;
+            let mut event = None;
+            let mut data = None;
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("id: ") {
+                    id = Some(v.to_string());
+                } else if let Some(v) = line.strip_prefix("event: ") {
+                    event = Some(v.to_string());
+                } else if let Some(v) = line.strip_prefix("data: ") {
+                    data = Some(v.to_string());
+                }
+            }
+            match (id, event, data) {
+                (Some(i), Some(e), Some(d)) => {
+                    let decoded: RemoteEvent = serde_json::from_str(&d).unwrap();
+                    Some((i, e, decoded))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+async fn read_sse_until(
+    resp: &mut reqwest::Response,
+    buf: &mut String,
+    predicate: impl Fn(&str) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !predicate(buf) {
+        let now = tokio::time::Instant::now();
+        assert!(
+            now < deadline,
+            "timed out waiting for SSE frame; buffer so far:\n{buf}"
+        );
+        let chunk = tokio::time::timeout(deadline - now, resp.chunk())
+            .await
+            .expect("SSE chunk timeout")
+            .expect("SSE chunk error")
+            .expect("SSE stream ended before predicate matched");
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+    }
+}
+
+#[tokio::test]
+async fn server_sse_streams_push_and_negative_edge_events_and_replays_last_event_id() {
+    let server_dir = TempDir::new().unwrap();
+    let handle = start_server(ServerConfig {
+        bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        data_dir: server_dir.path().to_path_buf(),
+        tokens: vec!["sse-secret".to_string()],
+        allow_unauthenticated: false,
+        allow_auto_create: true,
+        sse_heartbeat_secs: 60,
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    // Events endpoint requires Bearer auth
+    let unauth = client
+        .get(format!("{base}/v1/repos/sse-team/proj/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Open authorized live SSE stream before any push
+    let mut sse_resp = client
+        .get(format!("{base}/v1/repos/sse-team/proj/events"))
+        .bearer_auth("sse-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let ct = sse_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(ct.contains("text/event-stream"), "unexpected content-type: {ct}");
+
+    let mut live_buf = String::new();
+    read_sse_until(&mut sse_resp, &mut live_buf, |b| {
+        b.contains(": loom-events-ready\n\n")
+    })
+    .await;
+
+    // Upload CAS blobs and push capsule + NegativeEdge
+    let local_dir = TempDir::new().unwrap();
+    let cas = CasStore::open_default(local_dir.path().join("cas")).unwrap();
+    let file_hash = cas.put_bytes(b"pub fn sse_ok() -> bool { true }\n").unwrap();
+    let mut files = BTreeMap::new();
+    files.insert("src/lib.rs".to_string(), file_hash);
+    let snap_bytes = rmp_serde::to_vec_named(&WorkspaceSnapshot { files }).unwrap();
+    let snap_hash = cas.put_bytes(&snap_bytes).unwrap();
+
+    for h in [file_hash, snap_hash] {
+        let put = client
+            .put(format!("{base}/v1/repos/sse-team/proj/cas/{}", h.to_hex()))
+            .bearer_auth("sse-secret")
+            .header("content-type", "application/zstd")
+            .body(cas.get_raw_compressed(&h).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), 201);
+    }
+
+    let push_resp: RemotePushResponse = client
+        .post(format!("{base}/v1/repos/sse-team/proj/push"))
+        .bearer_auth("sse-secret")
+        .json(&RemotePushRequest {
+            branch: "main".into(),
+            expected_remote_head: None,
+            force: false,
+            new_head_capsule_id: Some("cap-sse-1".into()),
+            new_head_snapshot_cas: Some(snap_hash),
+            capsules: vec![CausalCapsule {
+                capsule_id: "cap-sse-1".into(),
+                viewport_id: "vp-1".into(),
+                agent_id: "agy".into(),
+                summary: "sse push capsule".into(),
+                snapshot_cas_hash: Some(snap_hash),
+                created_at_ns: 100,
+                ..Default::default()
+            }],
+            patches: Vec::new(),
+            negative_edges: vec![NegativeEdge {
+                edge_id: "ne-sse-1".into(),
+                edge_seq: 1,
+                viewport_id: "vp-1".into(),
+                touched_symbols: vec!["crate::sse_ok".into()],
+                failure_kind: FailureKind::Deadlock,
+                lesson_summary: "avoid nested mutex in sse handler".into(),
+                source: "loom_drop".into(),
+                created_at_ns: 95,
+                ..Default::default()
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(push_resp.accepted_capsules, 1);
+    assert_eq!(push_resp.accepted_negative_edges, 1);
+
+    // Live SSE stream receives both ref_updated (id=1) and negative_edge_added (id=2)
+    read_sse_until(&mut sse_resp, &mut live_buf, |b| {
+        parse_complete_sse_events(b).len() >= 2
+    })
+    .await;
+    let live_events = parse_complete_sse_events(&live_buf);
+    assert_eq!(live_events.len(), 2);
+    assert_eq!(live_events[0].0, "1");
+    assert_eq!(live_events[0].1, "ref_updated");
+    assert_eq!(live_events[0].2.seq, 1);
+    assert_eq!(
+        live_events[0].2.payload,
+        RemoteEventPayload::RefUpdated {
+            branch: "main".into(),
+            head_capsule_id: Some("cap-sse-1".into()),
+            head_snapshot_cas: Some(snap_hash),
+            accepted_capsules: 1,
+            accepted_patches: 0,
+        }
+    );
+    assert_eq!(live_events[1].0, "2");
+    assert_eq!(live_events[1].1, "negative_edge_added");
+    assert_eq!(live_events[1].2.seq, 2);
+    assert_eq!(
+        live_events[1].2.payload,
+        RemoteEventPayload::NegativeEdgeAdded {
+            edge_id: "ne-sse-1".into(),
+            failure_kind: FailureKind::Deadlock,
+            touched_symbols: vec!["crate::sse_ok".into()],
+            lesson_summary: "avoid nested mutex in sse handler".into(),
+        }
+    );
+
+    // Reconnect with Last-Event-ID: 1 -> replays id=2 only
+    let mut replay_resp = client
+        .get(format!("{base}/v1/repos/sse-team/proj/events"))
+        .bearer_auth("sse-secret")
+        .header("Last-Event-ID", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), 200);
+    let mut replay_buf = String::new();
+    read_sse_until(&mut replay_resp, &mut replay_buf, |b| {
+        !parse_complete_sse_events(b).is_empty()
+    })
+    .await;
+    let replayed = parse_complete_sse_events(&replay_buf);
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].0, "2");
+    assert_eq!(replayed[0].1, "negative_edge_added");
+    assert!(!replay_buf.contains("event: ref_updated"));
+
+    // Clean server shutdown completes promptly even while SSE streams remain open
+    tokio::time::timeout(Duration::from_secs(3), handle.shutdown())
+        .await
+        .expect("server shutdown timed out with active SSE stream")
+        .unwrap();
 }

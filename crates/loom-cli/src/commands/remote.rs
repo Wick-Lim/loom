@@ -77,7 +77,7 @@ pub fn cmd_remote_add(
     let root = resolve_repo_root(repo)?;
     let name = validate_remote_name(&name)?;
     let parsed = parse_remote_repo_url(&url).map_err(|m| anyhow::anyhow!("{m}"))?;
-    let canonical_url = format!("{}/{}", parsed.base_url, parsed.repo_slug);
+    let canonical_url = parsed.canonical_url();
 
     let (cfg_path, mut cfg) = load_repo_config(&root)?;
     if cfg.remotes.contains_key(&name) {
@@ -121,7 +121,7 @@ pub fn cmd_remote_set_url(
     let root = resolve_repo_root(repo)?;
     let name = validate_remote_name(&name)?;
     let parsed = parse_remote_repo_url(&url).map_err(|m| anyhow::anyhow!("{m}"))?;
-    let canonical_url = format!("{}/{}", parsed.base_url, parsed.repo_slug);
+    let canonical_url = parsed.canonical_url();
 
     let (cfg_path, mut cfg) = load_repo_config(&root)?;
     let entry = cfg
@@ -312,7 +312,7 @@ pub async fn cmd_clone(
 ) -> anyhow::Result<()> {
     let parsed = parse_remote_repo_url(&url).map_err(|m| anyhow::anyhow!("{m}"))?;
     let remote_name = validate_remote_name(&remote_name)?;
-    let canonical_url = format!("{}/{}", parsed.base_url, parsed.repo_slug);
+    let canonical_url = parsed.canonical_url();
 
     let dest_dir = dest.unwrap_or_else(|| PathBuf::from(&parsed.default_dir_name));
     let dest_existed = dest_dir.exists();

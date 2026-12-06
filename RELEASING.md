@@ -32,7 +32,7 @@ GitHub Actions 릴리즈 워크플로우([`.github/workflows/release.yml`](./.gi
 ## 2. 릴리즈 실행 절차
 
 1. **버전 동기화 확인**
-   - [`Cargo.toml`](./Cargo.toml)의 `[workspace.package] version` 및 `[workspace.dependencies]` 내 `loom-core`/`loom-vfs`/`loom-daemon` `version`이 목표 버전(예: `0.1.0`)과 일치하는지 확인합니다.
+   - [`Cargo.toml`](./Cargo.toml)의 `[workspace.package] version` 및 `[workspace.dependencies]` 내 `loom-core`/`loom-vfs`/`loom-daemon`/`loom-server` `version`이 목표 버전(예: `0.1.0`)과 일치하는지 확인합니다.
    - 필요 시 `npm/*/package.json` 버전 동기화:
      ```bash
      node scripts/generate-manifests.mjs --version 0.1.0 --sync-npm-only
@@ -57,7 +57,47 @@ GitHub Actions 릴리즈 워크플로우([`.github/workflows/release.yml`](./.gi
 
 ---
 
-## 3. GitHub 저장소 이름을 `Wick-Lim/loom` → `Wick-Lim/loom-vcs`로 변경할 경우
+## 3. 공식 Homebrew Core 등재 절차 (`brew install loom-vcs`)
+
+개인 Tap([`Formula/loom-vcs.rb`](./Formula/loom-vcs.rb))은 GitHub Releases 프리빌드 바이너리를 배포하여 `brew install wick-lim/tap/loom-vcs`를 지원합니다. 반면 **`brew install loom-vcs`**(Tap 접두사 없이 설치)를 지원하려면 공식 [`Homebrew/homebrew-core`](https://github.com/Homebrew/homebrew-core)용 **소스 빌드 포뮬러**([`packaging/homebrew-core/loom-vcs.rb`](./packaging/homebrew-core/loom-vcs.rb))를 제출해야 합니다.
+
+### 3.1. 사전 자격 요건 (Homebrew/homebrew-core)
+- **GitHub 인지도(Notability) 기준:**
+  - **소유자/기여자 직접 PR 제출 (Self-submission):** **225+ Stars**, **90+ Forks**, 또는 **90+ Watchers** 중 하나 충족
+  - **제3자 PR 제출:** **75+ Stars**, **30+ Forks**, 또는 **30+ Watchers** 중 하나 충족
+- **기술/정책 요건:**
+  - 이동하는 브랜치(`main`)가 아닌 **정식 릴리즈 태그 소스 타볼 + SHA-256 검증** 필수
+  - `depends_on "rust" => :build`, `deny_network_access!`, `def fetch` (`*std_cargo_fetch_args`), `*std_cargo_args(path: "crates/loom-cli")` 기반 **오프라인 소스 빌드** 필수 (`cmake`/OpenSSL 미사용)
+  - 오픈소스 듀얼 라이선스(`license any_of: ["MIT", "Apache-2.0"]`) 및 자체 업데이터(self-updater) 미사용
+
+### 3.2. 포뮬러 생성 및 PR 제출 체크리스트
+1. **릴리즈 태그 소스 타볼 SHA-256 계산 (`v0.1.0` 푸시 후 실행):**
+   ```bash
+   curl -fsSL https://github.com/Wick-Lim/loom/archive/refs/tags/v0.1.0.tar.gz | shasum -a 256
+   ```
+2. **소스 체크섬이 반영된 `homebrew-core` 포뮬러 생성:**
+   ```bash
+   node scripts/generate-manifests.mjs \
+     --version 0.1.0 \
+     --checksums path/to/SHA256SUMS.txt \
+     --source-sha256 <SOURCE_SHA256>
+   ```
+   생성된 [`packaging/homebrew-core/loom-vcs.rb`](./packaging/homebrew-core/loom-vcs.rb)를 포크한 `Homebrew/homebrew-core` 저장소의 `Formula/l/loom-vcs.rb` 위치에 복사합니다.
+3. **로컬 소스 빌드 · 기능 테스트 · 엄격 감사 (macOS / Linux):**
+   ```bash
+   HOMEBREW_NO_INSTALL_FROM_API=1 brew install --build-from-source loom-vcs
+   brew test loom-vcs
+   HOMEBREW_NO_INSTALL_FROM_API=1 brew audit --new --strict loom-vcs
+   brew style loom-vcs
+   ```
+4. **PR 제출 규칙:**
+   - 커밋 메시지: 단일 커밋 **`loom-vcs 0.1.0 (new formula)`**
+   - `bottle do` 블록은 수동으로 추가하지 않습니다(Homebrew CI가 머지 시 자동 생성).
+   - GitHub Actions macOS/Linux 보틀 빌드 및 테스트 통과 후 리뷰 승인 시 `brew install loom-vcs`가 활성화됩니다.
+
+---
+
+## 4. GitHub 저장소 이름을 `Wick-Lim/loom` → `Wick-Lim/loom-vcs`로 변경할 경우
 
 현재 저장소 URL은 `https://github.com/Wick-Lim/loom`입니다. 만약 향후 GitHub 저장소 이름을 `Wick-Lim/loom-vcs`로 변경한다면 아래 위치를 함께 업데이트하세요.
 
@@ -65,5 +105,6 @@ GitHub Actions 릴리즈 워크플로우([`.github/workflows/release.yml`](./.gi
 - [`npm/loom-vcs/package.json`](./npm/loom-vcs/package.json) 및 6개 플랫폼 패키지의 `repository` / `homepage` / `bugs`
 - [`npm/loom-vcs/bin/loom.cjs`](./npm/loom-vcs/bin/loom.cjs) 및 [`npm/loom-vcs/test/launcher.test.mjs`](./npm/loom-vcs/test/launcher.test.mjs)
 - [`scripts/generate-manifests.mjs`](./scripts/generate-manifests.mjs) 기본 `--repo` 값 (`DEFAULT` 및 생성된 매니페스트)
+- [`packaging/homebrew-core/loom-vcs.rb`](./packaging/homebrew-core/loom-vcs.rb)
 - [`scripts/install.sh`](./scripts/install.sh) 및 [`scripts/install.ps1`](./scripts/install.ps1) 기본 `LOOM_REPO` 값
 - [`README.md`](./README.md) 설치 URL

@@ -706,3 +706,500 @@ async fn remote_non_fast_forward_and_auth_failures_handled_cleanly() {
     drop(guard);
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_presigned_cas_and_subpath_url_work_without_leaking_bearer_token() {
+    use bytes::Bytes;
+    use http::header::{AUTHORIZATION, CONTENT_TYPE};
+    use http::{Method, Request, Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use loom_core::model::{AstPatchRecord, Blake3Hash, CausalCapsule, NegativeEdge};
+    use loom_core::remote::{
+        CasHasRequest, CasHasResponse, CasTransferTarget, RemotePullRequest, RemotePullResponse,
+        RemotePushRequest, RemotePushResponse,
+    };
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::convert::Infallible;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+
+    #[derive(Default)]
+    struct ObjectStoreState {
+        blobs: HashMap<String, Vec<u8>>,
+        put_count: usize,
+        get_count: usize,
+        auth_leak_count: usize,
+        header_mismatch_count: usize,
+    }
+
+    #[derive(Default)]
+    struct ServerlessMetaState {
+        head_capsule_id: Option<String>,
+        head_snapshot_cas: Option<Blake3Hash>,
+        capsules: Vec<CausalCapsule>,
+        patches: Vec<AstPatchRecord>,
+        negative_edges: Vec<NegativeEdge>,
+        cas_hashes: Vec<String>,
+        direct_cas_calls: usize,
+    }
+
+    fn text_json_resp<T: serde::Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
+        let bytes = serde_json::to_vec(body).unwrap();
+        Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(bytes)))
+            .unwrap()
+    }
+
+    let obj_state = Arc::new(StdMutex::new(ObjectStoreState::default()));
+    let obj_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let obj_addr = obj_listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let obj_state_srv = Arc::clone(&obj_state);
+    let mut obj_sd_rx = shutdown_rx.clone();
+    let obj_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = obj_sd_rx.changed() => break,
+                res = obj_listener.accept() => {
+                    let Ok((stream, _)) = res else { continue };
+                    let st = Arc::clone(&obj_state_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let st = Arc::clone(&st);
+                            async move {
+                                let method = req.method().clone();
+                                let path = req.uri().path().to_string();
+                                let has_auth = req.headers().contains_key(AUTHORIZATION);
+                                let op_hdr = req
+                                    .headers()
+                                    .get("x-presigned-op")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(|s| s.to_string());
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes().to_vec())
+                                    .unwrap_or_default();
+
+                                let mut guard = st.lock().unwrap();
+                                if has_auth {
+                                    guard.auth_leak_count += 1;
+                                    return Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::FORBIDDEN)
+                                            .body(Full::new(Bytes::from_static(b"auth token leaked")))
+                                            .unwrap(),
+                                    );
+                                }
+                                let key = path
+                                    .strip_prefix("/bucket/")
+                                    .and_then(|s| s.strip_suffix(".zst"))
+                                    .unwrap_or("")
+                                    .to_string();
+                                match method {
+                                    Method::PUT => {
+                                        if op_hdr.as_deref() != Some("put") {
+                                            guard.header_mismatch_count += 1;
+                                        }
+                                        guard.put_count += 1;
+                                        guard.blobs.insert(key, body_bytes);
+                                        Ok(Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap())
+                                    }
+                                    Method::GET => {
+                                        if op_hdr.as_deref() != Some("get") {
+                                            guard.header_mismatch_count += 1;
+                                        }
+                                        guard.get_count += 1;
+                                        if let Some(data) = guard.blobs.get(&key).cloned() {
+                                            Ok(Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(CONTENT_TYPE, "application/zstd")
+                                                .body(Full::new(Bytes::from(data)))
+                                                .unwrap())
+                                        } else {
+                                            Ok(Response::builder()
+                                                .status(StatusCode::NOT_FOUND)
+                                                .body(Full::new(Bytes::new()))
+                                                .unwrap())
+                                        }
+                                    }
+                                    _ => Ok(Response::builder()
+                                        .status(StatusCode::METHOD_NOT_ALLOWED)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()),
+                                }
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let meta_state = Arc::new(StdMutex::new(ServerlessMetaState::default()));
+    let api_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+
+    let api_meta = Arc::clone(&meta_state);
+    let api_obj = Arc::clone(&obj_state);
+    let api_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = api_listener.accept() => {
+                    let Ok((stream, _)) = res else { continue };
+                    let meta = Arc::clone(&api_meta);
+                    let obj = Arc::clone(&api_obj);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let meta = Arc::clone(&meta);
+                            let obj = Arc::clone(&obj);
+                            async move {
+                                let auth_ok = req
+                                    .headers()
+                                    .get(AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok())
+                                    == Some("Bearer serverless-tok");
+                                if !auth_ok {
+                                    return Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::UNAUTHORIZED)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    );
+                                }
+                                let method = req.method().clone();
+                                let path = req.uri().path().to_string();
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes().to_vec())
+                                    .unwrap_or_default();
+
+                                if path.starts_with("/api/loom/v1/repos/org/proj/cas/")
+                                    && !path.ends_with("/cas/has")
+                                {
+                                    meta.lock().unwrap().direct_cas_calls += 1;
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                        .body(Full::new(Bytes::from_static(
+                                            b"direct CAS route must be bypassed when presigned URLs are supplied",
+                                        )))
+                                        .unwrap());
+                                }
+
+                                match (method, path.as_str()) {
+                                    (Method::POST, "/api/loom/v1/repos/org/proj/cas/has") => {
+                                        let parsed: CasHasRequest =
+                                            serde_json::from_slice(&body_bytes).unwrap();
+                                        let guard = obj.lock().unwrap();
+                                        let mut missing = Vec::new();
+                                        let mut upload_urls = BTreeMap::new();
+                                        for h in parsed.hashes {
+                                            let hex = h.to_hex();
+                                            if !guard.blobs.contains_key(&hex) {
+                                                missing.push(h);
+                                                upload_urls.insert(
+                                                    hex.clone(),
+                                                    CasTransferTarget {
+                                                        url: format!(
+                                                            "http://{obj_addr}/bucket/{hex}.zst?sig=put"
+                                                        ),
+                                                        method: Some("PUT".into()),
+                                                        headers: BTreeMap::from([(
+                                                            "x-presigned-op".into(),
+                                                            "put".into(),
+                                                        )]),
+                                                        encoding: Some("zstd".into()),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        Ok(text_json_resp(
+                                            StatusCode::OK,
+                                            &CasHasResponse {
+                                                missing,
+                                                upload_urls,
+                                            },
+                                        ))
+                                    }
+                                    (Method::POST, "/api/loom/v1/repos/org/proj/push") => {
+                                        let req_push: RemotePushRequest =
+                                            serde_json::from_slice(&body_bytes).unwrap();
+                                        let obj_guard = obj.lock().unwrap();
+                                        let all_hashes: Vec<String> =
+                                            obj_guard.blobs.keys().cloned().collect();
+                                        drop(obj_guard);
+
+                                        let mut m = meta.lock().unwrap();
+                                        let accepted_capsules = req_push.capsules.len();
+                                        let accepted_patches = req_push.patches.len();
+                                        let accepted_negative_edges = req_push.negative_edges.len();
+                                        m.head_capsule_id = req_push.new_head_capsule_id.clone();
+                                        m.head_snapshot_cas = req_push.new_head_snapshot_cas;
+                                        m.capsules.extend(req_push.capsules);
+                                        m.patches.extend(req_push.patches);
+                                        m.negative_edges.extend(req_push.negative_edges);
+                                        m.cas_hashes = all_hashes;
+                                        Ok(text_json_resp(
+                                            StatusCode::OK,
+                                            &RemotePushResponse {
+                                                repo: "org/proj".into(),
+                                                branch: req_push.branch,
+                                                head_capsule_id: m.head_capsule_id.clone(),
+                                                head_snapshot_cas: m.head_snapshot_cas,
+                                                accepted_capsules,
+                                                accepted_patches,
+                                                accepted_negative_edges,
+                                            },
+                                        ))
+                                    }
+                                    (Method::POST, "/api/loom/v1/repos/org/proj/pull") => {
+                                        let req_pull: RemotePullRequest =
+                                            serde_json::from_slice(&body_bytes).unwrap();
+                                        let known_cas: HashSet<String> = req_pull
+                                            .known_cas_hashes
+                                            .iter()
+                                            .map(|h| h.to_hex())
+                                            .collect();
+                                        let m = meta.lock().unwrap();
+                                        let mut required_cas_hashes = Vec::new();
+                                        let mut download_urls = BTreeMap::new();
+                                        for hex in &m.cas_hashes {
+                                            if !known_cas.contains(hex) {
+                                                required_cas_hashes
+                                                    .push(Blake3Hash::from_hex(hex).unwrap());
+                                                download_urls.insert(
+                                                    hex.clone(),
+                                                    CasTransferTarget {
+                                                        url: format!(
+                                                            "http://{obj_addr}/bucket/{hex}.zst?sig=get"
+                                                        ),
+                                                        method: None,
+                                                        headers: BTreeMap::from([(
+                                                            "x-presigned-op".into(),
+                                                            "get".into(),
+                                                        )]),
+                                                        encoding: Some("zstd".into()),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        Ok(text_json_resp(
+                                            StatusCode::OK,
+                                            &RemotePullResponse {
+                                                repo: "org/proj".into(),
+                                                branch: req_pull.branch,
+                                                head_capsule_id: m.head_capsule_id.clone(),
+                                                head_snapshot_cas: m.head_snapshot_cas,
+                                                capsules: m.capsules.clone(),
+                                                patches: m.patches.clone(),
+                                                negative_edges: m.negative_edges.clone(),
+                                                required_cas_hashes,
+                                                download_urls,
+                                            },
+                                        ))
+                                    }
+                                    _ => Ok(Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()),
+                                }
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let remote_url = format!("http://{api_addr}/api/loom/repos/org/proj");
+    let mut guard = DaemonGuard::new();
+
+    let tmp_a = TempDir::new().unwrap();
+    let repo_a = strip_verbatim(&canonical_repo_root(tmp_a.path()).unwrap());
+    guard.track(repo_a.clone());
+    std::fs::create_dir_all(repo_a.join("src")).unwrap();
+    std::fs::write(
+        repo_a.join("src/lib.rs"),
+        "pub fn hello() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
+
+    let repo_a_str = repo_a.to_string_lossy().into_owned();
+    assert_ok(&run_loom(&["--repo", &repo_a_str, "init", "--json"], &[]), "init a");
+    let vp_feat = assert_ok(
+        &run_loom(
+            &["--repo", &repo_a_str, "spawn", "-n", "feat", "-m", "add ping", "--json"],
+            &[],
+        ),
+        "spawn feat",
+    );
+    std::fs::write(
+        PathBuf::from(vp_feat["path"].as_str().unwrap()).join("src/lib.rs"),
+        "pub fn hello() -> i32 {\n    1\n}\n\npub fn ping() -> i32 {\n    7\n}\n",
+    )
+    .unwrap();
+    let seal_out = assert_ok(
+        &run_loom(
+            &[
+                "--repo",
+                &repo_a_str,
+                "seal",
+                "--viewport",
+                "feat",
+                "-v",
+                noop_verify_cmd(),
+                "-m",
+                "add ping fn",
+                "--json",
+            ],
+            &[],
+        ),
+        "seal feat",
+    );
+    let sealed_cap_id = seal_out["capsule_id"].as_str().unwrap().to_string();
+
+    assert_ok(
+        &run_loom(
+            &["--repo", &repo_a_str, "spawn", "-n", "deadend", "-m", "bad opt", "--json"],
+            &[],
+        ),
+        "spawn deadend",
+    );
+    assert_ok(
+        &run_loom(
+            &[
+                "--repo",
+                &repo_a_str,
+                "drop",
+                "--viewport",
+                "deadend",
+                "-r",
+                "unsafe unwrap in ping",
+                "-k",
+                "DesignDeadEnd",
+                "--json",
+            ],
+            &[],
+        ),
+        "drop deadend",
+    );
+
+    let add_out = assert_ok(
+        &run_loom(
+            &[
+                "--repo",
+                &repo_a_str,
+                "remote",
+                "add",
+                "origin",
+                &remote_url,
+                "--token",
+                "serverless-tok",
+                "--json",
+            ],
+            &[],
+        ),
+        "remote add subpath",
+    );
+    assert_eq!(add_out["url"], remote_url);
+
+    let list_out = run_loom(&["--repo", &repo_a_str, "remote", "list", "--json"], &[]);
+    let list_json = assert_ok(&list_out, "remote list");
+    assert_eq!(list_json[0]["url"], remote_url);
+    assert_eq!(list_json[0]["has_token"], true);
+    assert!(!String::from_utf8_lossy(&list_out.stdout).contains("serverless-tok"));
+
+    let push_res = assert_ok(
+        &run_loom(&["--repo", &repo_a_str, "push", "origin", "main", "--json"], &[]),
+        "presigned push",
+    );
+    assert_eq!(push_res["head_capsule_id"], sealed_cap_id);
+    assert_eq!(push_res["pushed_negative_edges"], 1);
+    assert!(push_res["uploaded_cas_blobs"].as_u64().unwrap() >= 1);
+
+    let clone_parent = TempDir::new().unwrap();
+    let clone_dest = clone_parent.path().join("cloned-serverless");
+    let clone_dest_str = clone_dest.to_string_lossy().into_owned();
+    guard.track(clone_dest.clone());
+
+    let clone_res = assert_ok(
+        &run_loom(
+            &[
+                "clone",
+                &remote_url,
+                &clone_dest_str,
+                "--token",
+                "serverless-tok",
+                "--json",
+            ],
+            &[],
+        ),
+        "presigned clone",
+    );
+    assert_eq!(clone_res["head_capsule_id"], sealed_cap_id);
+    assert_eq!(clone_res["restored_negative_edges"], 1);
+    assert!(clone_res["downloaded_cas_blobs"].as_u64().unwrap() >= 1);
+    assert!(
+        std::fs::read_to_string(clone_dest.join("src/lib.rs"))
+            .unwrap()
+            .contains("pub fn ping() -> i32")
+    );
+
+    {
+        let o = obj_state.lock().unwrap();
+        assert!(o.put_count >= 1, "expected presigned PUTs, got {}", o.put_count);
+        assert!(o.get_count >= 1, "expected presigned GETs, got {}", o.get_count);
+        assert_eq!(o.auth_leak_count, 0, "Bearer token leaked to object storage!");
+        assert_eq!(o.header_mismatch_count, 0, "presigned headers mismatch");
+        let m = meta_state.lock().unwrap();
+        assert_eq!(m.direct_cas_calls, 0, "direct /cas route unexpectedly hit");
+    }
+
+    shutdown_daemon_ipc(&clone_dest);
+    let cloned_db = {
+        let db_path = clone_dest.join(".loom/state.redb");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match StateDb::open_or_create(&db_path) {
+                Ok(db) => break db,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Err(e) => panic!("failed to open cloned state.redb: {e}"),
+            }
+        }
+    };
+    assert!(cloned_db.get_capsule(&sealed_cap_id).unwrap().is_some());
+    let cloned_edges = cloned_db.list_all_negative_edges().unwrap();
+    assert_eq!(cloned_edges.len(), 1);
+    assert_eq!(cloned_edges[0].lesson_summary, "unsafe unwrap in ping");
+    drop(cloned_db);
+
+    drop(guard);
+    let _ = shutdown_tx.send(true);
+    let _ = obj_task.await;
+    let _ = api_task.await;
+}
