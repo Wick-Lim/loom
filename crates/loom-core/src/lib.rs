@@ -1,6 +1,7 @@
 pub mod cas;
 pub mod config;
 pub mod crdt;
+pub mod credentials;
 pub mod cst;
 pub mod db;
 pub mod model;

@@ -216,12 +216,12 @@ loom log --capsules --symbol crate::auth::TokenVerifier::verify
 loom undo
 loom gc --prune-viewports
 
-# 7. Loom 네이티브 원격 서버 실행 및 원격 동기화 (Zstd-3 CAS + 캡슐 DAG + 실패 기억 원본 보존)
-LOOM_SERVER_TOKEN=my-secret loom serve --bind 127.0.0.1:9418 --data-dir ./loom-data
-loom remote add origin http://127.0.0.1:9418/my-repo --token-env LOOM_TOKEN
-LOOM_TOKEN=my-secret loom push origin main
-LOOM_TOKEN=my-secret loom pull origin main
-LOOM_TOKEN=my-secret loom clone http://127.0.0.1:9418/my-repo ./my-repo-copy
+# 7. LoomHub 클라우드 원클릭 기기 로그인 및 원격 동기화 (Zstd-3 CAS + 캡슐 DAG + 실패 기억 보존)
+loom auth login
+loom remote add origin https://loomhub.web.app/api/loom/repos/<handle>/<repo>
+loom push origin main
+loom pull origin main
+loom clone https://loomhub.web.app/api/loom/repos/<handle>/<repo> ./my-repo-copy
 
 # 8. 표준 Git 원격과 커밋 + refs/notes/loom 양방향 동기화
 loom git push origin main
@@ -247,6 +247,7 @@ loom git pull origin main
 | `loom undo [--op <SEQ_ID>]` | `op_log` 기반 직전 또는 지정 시퀀스 상태 전이 원자적 롤백 |
 | `loom gc [--prune-viewports]` | 종료된 뷰포트 정리, 미참조 CAS 청크 및 컴팩션된 WAL 세그먼트 정리 |
 | `loom mcp serve [--viewport <NAME_OR_ID>] [--http <ADDR>]` | 내장 MCP 서버 실행 (기본 `stdio`, `--http` 지정 시 Streamable HTTP) |
+| `loom auth <login|status|logout> [--server <URL>]` | 브라우저/모바일 기기 코드(`/activate`) 승인으로 LoomHub에 로그인하고 `~/.loom/credentials.json`에 자격증명 자동 저장 |
 | `loom serve [--bind <ADDR>] [--data-dir <DIR>] [--token <TOKEN>]` | Loom 네이티브 원격 HTTP 서버 실행 (`loom-server` 멀티콜 지원, `LOOM_SERVER_TOKEN` 인증) |
 | `loom remote <add|list|set-url|remove> ...` | `.loom/config.toml` 네이티브 원격 저장소 및 `--token` / `--token-env` 설정 관리 |
 | `loom push [REMOTE] [BRANCH] [--token <TOKEN>] [--force]` | Zstd-3 CAS 블롭 · 캡슐 DAG · 패치 · 실패 기억을 Loom 네이티브 원격으로 무손실 전송 |
@@ -303,7 +304,7 @@ loom --repo /path/to/repo mcp serve --viewport auth-refactor --http 127.0.0.1:87
 | `--no-auth` | — | `false` | 인증 비활성화 (미지정 시 토큰 없이 기동 거부) |
 | `--no-auto-create` | — | `false` | 첫 `push` 시 미생성 저장소 자동 초기화 비활성화 |
 
-- **클라이언트 Bearer 토큰 해석 우선순위:** `--token` 플래그 → `LOOM_TOKEN` → `LOOM_REMOTE_TOKEN` → `.loom/config.toml`의 `remotes.<name>.token_env` → `remotes.<name>.token` (`loom remote list` 및 `op_log` 요약에는 원문 토큰이 노출되지 않습니다.)
+- **클라이언트 Bearer 토큰 해석 우선순위:** `--token` 플래그 → `LOOM_TOKEN` → `LOOM_REMOTE_TOKEN` → `.loom/config.toml`의 `remotes.<name>.token_env` → `remotes.<name>.token` → `loom auth login`으로 저장된 `~/.loom/credentials.json` 호스트별 자격증명 (`loom remote list` 및 `op_log` 요약에는 원문 토큰이 노출되지 않습니다.)
 
 ### HTTP 엔드포인트 및 서버리스/SSE 확장 (`/v1`)
 

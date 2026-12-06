@@ -67,6 +67,7 @@ fn resolve_remote_target(
 fn resolve_bearer_token(
     explicit: Option<&str>,
     remote_cfg: Option<&RemoteConfig>,
+    remote_base_url: &str,
 ) -> Option<String> {
     if let Some(tok) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(tok.to_string());
@@ -94,6 +95,11 @@ fn resolve_bearer_token(
                 return Some(trimmed.to_string());
             }
         }
+    }
+    if let Ok(store) = loom_core::credentials::CredentialStore::load_default()
+        && let Some(saved_tok) = store.lookup_token_for_url(remote_base_url)
+    {
+        return Some(saved_tok);
     }
     None
 }
@@ -240,7 +246,8 @@ pub async fn remote_push(
     let (remote_name, parsed, remote_cfg) =
         resolve_remote_target(&ctx.repo_root, &ctx.config, remote.as_deref())?;
     let branch_name = resolve_branch(branch.as_deref())?;
-    let resolved_token = resolve_bearer_token(token.as_deref(), remote_cfg.as_ref());
+    let resolved_token =
+        resolve_bearer_token(token.as_deref(), remote_cfg.as_ref(), &parsed.base_url);
     let r_key = remote_key(&parsed);
     let display_url = r_key.clone();
 
@@ -525,7 +532,8 @@ pub async fn remote_pull(
     let (remote_name, parsed, remote_cfg) =
         resolve_remote_target(&ctx.repo_root, &ctx.config, remote.as_deref())?;
     let branch_name = resolve_branch(branch.as_deref())?;
-    let resolved_token = resolve_bearer_token(token.as_deref(), remote_cfg.as_ref());
+    let resolved_token =
+        resolve_bearer_token(token.as_deref(), remote_cfg.as_ref(), &parsed.base_url);
     let r_key = remote_key(&parsed);
     let display_url = r_key.clone();
 

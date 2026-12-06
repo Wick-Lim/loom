@@ -26,6 +26,7 @@ loom-daemon.workspace = true
 loom-server.workspace = true
 loom-vfs.workspace = true
 ratatui.workspace = true
+reqwest.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true

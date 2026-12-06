@@ -2691,6 +2691,7 @@ dependencies = [
  "loom-vcs-server",
  "loom-vcs-vfs",
  "ratatui",
+ "reqwest",
  "rmp-serde",
  "serde",
  "serde_json",

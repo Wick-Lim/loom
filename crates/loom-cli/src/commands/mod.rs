@@ -1,8 +1,10 @@
+pub mod auth;
 pub mod drop;
 pub mod git;
 pub mod remote;
 pub mod seal;
 
+pub use auth::{cmd_auth_login, cmd_auth_logout, cmd_auth_status};
 pub use drop::cmd_drop;
 pub use git::{cmd_git_pull, cmd_git_push};
 pub use remote::{

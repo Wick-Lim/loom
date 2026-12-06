@@ -140,6 +140,12 @@ enum Commands {
         no_auto_create: bool,
     },
 
+    /// Authenticate with LoomHub (browser device approval or PAT) for push/pull/clone
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommands,
+    },
+
     /// Manage configured Loom-native remotes in .loom/config.toml
     Remote {
         #[command(subcommand)]
@@ -178,6 +184,32 @@ enum Commands {
         token_env: Option<String>,
         #[arg(long)]
         colocate_git: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommands {
+    /// Sign in to LoomHub via browser device code (`/activate`) or `--token`
+    Login {
+        /// LoomHub / Loom remote server URL (defaults to https://loomhub.web.app/api/loom)
+        #[arg(long, env = "LOOMHUB_URL")]
+        server: Option<String>,
+        /// Authenticate directly with a Personal Access Token instead of browser device flow
+        #[arg(long)]
+        token: Option<String>,
+        /// Print the verification URL without launching a browser automatically
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Show current LoomHub authentication status
+    Status {
+        #[arg(long, env = "LOOMHUB_URL")]
+        server: Option<String>,
+    },
+    /// Revoke and remove stored credentials for a LoomHub server
+    Logout {
+        #[arg(long, env = "LOOMHUB_URL")]
+        server: Option<String>,
     },
 }
 
@@ -372,6 +404,24 @@ fn main() -> anyhow::Result<()> {
                 commands::cmd_serve(data_dir, bind, tokens, no_auth, no_auto_create).await?;
                 Ok(0)
             }
+            Commands::Auth { command } => match command {
+                AuthCommands::Login {
+                    server,
+                    token,
+                    no_browser,
+                } => {
+                    commands::cmd_auth_login(server, token, no_browser, cli.json).await?;
+                    Ok(0)
+                }
+                AuthCommands::Status { server } => {
+                    commands::cmd_auth_status(server, cli.json).await?;
+                    Ok(0)
+                }
+                AuthCommands::Logout { server } => {
+                    commands::cmd_auth_logout(server, cli.json).await?;
+                    Ok(0)
+                }
+            },
             Commands::Remote { command } => match command {
                 RemoteCommands::Add {
                     name,
